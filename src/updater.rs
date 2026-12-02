@@ -192,6 +192,15 @@ impl AppUpdater {
 
         let current_exe =
             std::env::current_exe().map_err(|e| format!("Не найден путь к exe: {e}"))?;
+        // Ensure `WebView2Loader.dll` sits right beside `staged_exe` so Windows loader can
+        // launch `staged_exe --apply-update` from the temp staging directory.
+        let staged_wv2 = stage_dir.join("WebView2Loader.dll");
+        if !staged_wv2.is_file()
+            && let Some(cur_wv2) = current_exe.parent().map(|p| p.join("WebView2Loader.dll"))
+            && cur_wv2.is_file()
+        {
+            let _ = fs::copy(&cur_wv2, &staged_wv2);
+        }
         let backup_dir = self
             .root
             .join("backups")
@@ -675,6 +684,9 @@ fn extract_rust_exe(archive_path: &Path, stage_dir: &Path) -> Result<PathBuf, St
             if let Ok(mut out) = File::create(&companion) {
                 let _ = io::copy(&mut entry, &mut out);
             }
+            if rel == "WebView2Loader.dll" {
+                let _ = fs::copy(&companion, stage_dir.join("WebView2Loader.dll"));
+            }
         }
     }
 
@@ -782,5 +794,37 @@ mod tests {
     #[test]
     fn builds_native_tls_agent_without_panic() {
         let _agent = super::build_agent();
+    }
+
+    #[test]
+    fn extracts_staged_exe_with_adjacent_webview2_loader_and_bundle() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("ap-zip-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("release.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("AFTERPLAY Rust/AFTERPLAY-Rust.exe", opts)
+                .unwrap();
+            zw.write_all(b"MZ-FAKE-EXE").unwrap();
+            zw.start_file("AFTERPLAY Rust/WebView2Loader.dll", opts)
+                .unwrap();
+            zw.write_all(b"MZ-FAKE-WV2").unwrap();
+            zw.start_file("AFTERPLAY Rust/resources.pri", opts).unwrap();
+            zw.write_all(b"PRI").unwrap();
+            zw.finish().unwrap();
+        }
+        let stage = tmp.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let exe = super::extract_rust_exe(&zip_path, &stage).unwrap();
+        assert!(exe.is_file());
+        assert!(
+            stage.join("WebView2Loader.dll").is_file(),
+            "WebView2Loader.dll must sit next to staged exe for --apply-update"
+        );
+        assert!(stage.join("bundle").join("resources.pri").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
