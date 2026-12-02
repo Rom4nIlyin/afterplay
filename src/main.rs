@@ -4,13 +4,11 @@ mod assets;
 mod audio_wasapi;
 mod bug_report;
 mod config;
-mod customization;
 mod desktop;
 mod editor;
 mod feedback;
 mod ffmpeg;
 mod hotkeys;
-mod inputs;
 mod library;
 mod paths;
 mod profiles;
@@ -37,7 +35,6 @@ pub enum UserEvent {
     ShowWindow,
     ToggleWindow,
     ApplyChrome { bg_bgr: u32, text_bgr: u32 },
-    WindowControl(String),
 }
 
 fn log_line(data_dir: &Path, msg: &str) {
@@ -342,15 +339,6 @@ fn main() {
             Event::UserEvent(UserEvent::ApplyChrome { bg_bgr, text_bgr }) => {
                 apply_dwm_chrome(&window, bg_bgr, text_bgr);
             }
-            Event::UserEvent(UserEvent::WindowControl(cmd)) => match cmd.as_str() {
-                "minimize" => window.set_minimized(true),
-                "maximize" => window.set_maximized(!window.is_maximized()),
-                "close" => window.set_visible(false),
-                "drag" => {
-                    let _ = window.drag_window();
-                }
-                _ => {}
-            },
             Event::UserEvent(UserEvent::ExitApp) => {
                 exiting = true;
                 srv.state.replay.shutdown();

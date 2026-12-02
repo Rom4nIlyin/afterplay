@@ -63,17 +63,24 @@ pub fn default_settings(data_dir: &Path) -> Value {
         "updates": {
             "auto_enabled": true
         },
-        "appearance": {
-            "theme": "afterglow",
-            "library_view": "gallery"
+        "customization": {
+            "afterglow_accent": "#FF8A3D",
+            "card_size": 240,
+            "animation": "calm",
+            "notice_position": "top-right",
+            "notice_size": 100,
+            "notice_opacity": 96,
+            "notice_duration": 3.8,
+            "timer_default": false,
+            "sounds": {
+                "enabled": true,
+                "pack": "soft",
+                "mark": { "enabled": true, "volume": 45, "asset": "" },
+                "saving": { "enabled": true, "volume": 35, "asset": "" },
+                "success": { "enabled": true, "volume": 50, "asset": "" },
+                "error": { "enabled": true, "volume": 45, "asset": "" }
+            }
         },
-        "appearance_presets": {},
-        "clip_covers": {},
-        "input_recording": {
-            "enabled": false
-        },
-        "input_overlays": {},
-        "customization": crate::customization::defaults(),
         "desktop": {
             "app": {
                 "close_action": "tray",
@@ -100,14 +107,20 @@ pub fn default_settings(data_dir: &Path) -> Value {
             "clip_2": "Ctrl+Alt+F7"
         },
         "quick_clips": [30, 120],
-        "pet": {
-            "enabled": false,
-            "sound": true
-        },
         "replay": crate::profiles::default_replay_settings(),
-        "ui_prefs": {},
-        "editor_layout": {
-            "timeline_height": 220
-        }
+        "ui_prefs": {}
     })
+}
+
+/// Deep-merges a UI customization patch (preserving nested `sounds` event entries).
+pub fn merge_customization(dst: &mut Value, patch: &Value) {
+    let Some(src_obj) = patch.as_object() else {
+        return;
+    };
+    if !dst.is_object() {
+        *dst = json!({});
+    }
+    if let Some(dst_obj) = dst.as_object_mut() {
+        merge_maps(dst_obj, src_obj.clone());
+    }
 }

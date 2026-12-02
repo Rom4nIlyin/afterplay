@@ -1,19 +1,12 @@
 use crate::assets::{content_type_for, get_ui_file};
 use crate::bug_report;
-use crate::config::{atomic_write_json, load_settings, save_settings};
-use crate::customization;
+use crate::config::{load_settings, merge_customization, save_settings};
 use crate::desktop;
-use crate::editor::{
-    audio_preview, export_clip, export_montage, filmstrip, frame_step, validate_montage_segments,
-    waveform,
-};
+use crate::editor::{audio_preview, export_clip, filmstrip, waveform};
 use crate::ffmpeg::{find_ffmpeg, hidden_command, probe_video};
 use crate::hotkeys::{GlobalHotkeys, validate_hotkeys};
-use crate::inputs;
 use crate::library::{LibraryDb, is_internal_media, recording_dir};
-use crate::profiles::{
-    apply_profile, configure_profile, create_profile, list_profiles, remove_profile, save_profile,
-};
+use crate::profiles::{apply_profile, configure_profile, create_profile, remove_profile};
 use crate::replay::ReplayEngine;
 use crate::updater::AppUpdater;
 use crate::win_system::{
@@ -415,14 +408,6 @@ fn handle_request(mut req: Request, state: &AppState) {
                 return;
             }
 
-            if let Some(name) = route.strip_prefix("custom-assets/")
-                && let Ok(p) = customization::resolve_asset_path(&state.data, name)
-                && p.is_file()
-            {
-                serve_file_ranged(req, &p, "private, max-age=300");
-                return;
-            }
-
             if let Some(cid) = route.strip_prefix("thumb/") {
                 match state.library.ensure_thumbnail(cid) {
                     Ok(p) => serve_file_ranged(req, &p, "private, max-age=300"),
@@ -658,10 +643,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
                 "settings": settings.get("replay").cloned().unwrap_or_else(|| json!({}))
             }))
         }
-        "replay_applications" => Ok(json!({
-            "applications": list_applications(),
-            "audio_applications": list_audio_applications()
-        })),
         "hotkeys_edit" => {
             let enabled = args
                 .get("enabled")
@@ -759,23 +740,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
                 },
             ))
         }
-        "replay_config" => state.replay.configure(&args),
-        "replay_mark" => {
-            let custom = customization_snapshot(&state.settings);
-            let res = state.replay.add_marker();
-            if let Ok(ref v) = res {
-                let cnt = v.get("count").and_then(Value::as_u64).unwrap_or(1);
-                crate::feedback::notify_event(
-                    &state.data,
-                    &custom,
-                    crate::feedback::NoticeKind::Mark,
-                    "Метка добавлена",
-                    &format!("Всего меток в записи: {cnt}"),
-                    true,
-                );
-            }
-            res
-        }
         "recording_start" => {
             let r = state.replay.clone();
             Ok(spawn_job(
@@ -834,11 +798,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
                 },
             ))
         }
-        "mic_toggle" => state.replay.toggle_microphone(),
-        "profile_list" => {
-            let settings = state.settings.lock().expect("settings lock");
-            Ok(Value::Array(list_profiles(&settings)))
-        }
         "profile_new" => {
             let mut settings = state.settings.lock().expect("settings lock");
             let profile = create_profile(&mut settings)?;
@@ -875,151 +834,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
             remove_profile(&mut settings, path)?;
             save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true}))
-        }
-        "profile_save" => {
-            if state.replay.is_active() {
-                return Err("Остановите повтор или запись перед изменением профиля".to_string());
-            }
-            let mut settings = state.settings.lock().expect("settings lock");
-            let saved = save_profile(&mut settings, &args)?;
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(saved)
-        }
-        "auto_toggle" => {
-            let mut settings = state.settings.lock().expect("settings lock");
-            let cur = settings
-                .get("auto_record")
-                .and_then(|v| v.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            settings["auto_record"]["enabled"] = json!(!cur);
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(json!({
-                "active": state.replay.auto_active(),
-                "settings": settings["auto_record"].clone()
-            }))
-        }
-        "inputs_config" => {
-            let enabled = args
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| "Ожидался переключатель записи нажатий".to_string())?;
-            state.replay.configure_inputs(enabled)?;
-            let settings = state.settings.lock().expect("settings lock").clone();
-            let (hotkey_ok, hotkey_error) = state.hotkeys.state();
-            let active_profile = active_profile_name(&settings);
-            Ok(state
-                .replay
-                .state(&settings, hotkey_ok, hotkey_error, active_profile))
-        }
-        "clip_inputs" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Не указан id клипа".to_string())?;
-            let clip = state.library.get_clip(id)?;
-            let settings = state.settings.lock().expect("settings lock").clone();
-            inputs::clip_metadata(&clip, &settings)
-        }
-        "clip_inputs_config" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Не указан id клипа".to_string())?;
-            let _ = state.library.get_clip(id)?;
-            let validated = inputs::validate_overlay_settings(args.get("settings"))?;
-            let val = serde_json::to_value(&validated).map_err(|e| e.to_string())?;
-            let mut settings = state.settings.lock().expect("settings lock");
-            if !settings["input_overlays"].is_object() {
-                settings["input_overlays"] = json!({});
-            }
-            settings["input_overlays"][id] = val.clone();
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(val)
-        }
-        "clip_frame_step" => {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Не указан id клипа".to_string())?;
-            let clip = state.library.get_clip(id)?;
-            let at = args.get("time").and_then(Value::as_f64).unwrap_or(0.0);
-            let dir = args.get("direction").and_then(Value::as_i64).unwrap_or(1);
-            frame_step(&state.root, &clip, at, dir)
-        }
-        "montage_project" => {
-            let path = state.data.join("projects").join("montage.json");
-            let proj = if path.is_file() {
-                fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            } else {
-                None
-            };
-            Ok(json!({"project": proj}))
-        }
-        "montage_project_save" => {
-            let project = args
-                .get("project")
-                .filter(|p| p.is_object())
-                .ok_or_else(|| "Некорректный проект монтажа".to_string())?;
-            let segs = project
-                .get("segments")
-                .and_then(Value::as_array)
-                .filter(|a| a.len() <= 50)
-                .ok_or_else(|| "Некорректный проект монтажа".to_string())?;
-            for row in segs {
-                let obj = row
-                    .as_object()
-                    .ok_or_else(|| "Некорректный фрагмент".to_string())?;
-                let cid = obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Некорректный фрагмент".to_string())?;
-                let clip = state.library.get_clip(cid)?;
-                let dur = clip.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
-                let start = obj.get("start").and_then(Value::as_f64).unwrap_or(-1.0);
-                let end = obj.get("end").and_then(Value::as_f64).unwrap_or(-1.0);
-                let at = obj.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-                if !start.is_finite()
-                    || !end.is_finite()
-                    || !at.is_finite()
-                    || start < 0.0
-                    || start >= end
-                    || end > dur + 0.05
-                    || !(0.0..=86400.0).contains(&at)
-                {
-                    return Err("Проверь границы фрагмента".to_string());
-                }
-            }
-            let path = state.data.join("projects").join("montage.json");
-            atomic_write_json(&path, project).map_err(|e| e.to_string())?;
-            Ok(json!({"ok": true}))
-        }
-        "montage_export" => {
-            let _ = validate_montage_segments(&state.root, &state.library, args.get("segments"))?;
-            let root = state.root.clone();
-            let data = state.data.clone();
-            let lib = state.library.clone();
-            let settings = state.settings.lock().expect("settings lock").clone();
-            let rec_dir = recording_dir(&settings, &data);
-            Ok(spawn_job(
-                state,
-                "Сборка подборки",
-                true,
-                move |cancel, update| {
-                    export_montage(
-                        &root,
-                        &data,
-                        &rec_dir,
-                        &lib,
-                        &settings,
-                        &args,
-                        cancel,
-                        |pct, msg| update(pct, msg),
-                    )
-                },
-            ))
         }
         "language_config" => {
             let lang = args
@@ -1140,7 +954,10 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
             if let Some(obj) = export_args.as_object_mut() {
                 obj.insert(
                     "customization".to_string(),
-                    customization::current(&settings),
+                    settings
+                        .get("customization")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
                 );
                 obj.insert(
                     "language".to_string(),
@@ -1209,10 +1026,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
                 return Err("Не удалось скопировать файл в буфер обмена".to_string());
             }
             Ok(json!({"ok": true}))
-        }
-        "exports" => {
-            let settings = state.settings.lock().expect("settings lock").clone();
-            Ok(Value::Array(state.library.list_exports(&settings)))
         }
         "settings" => {
             let mut settings = state.settings.lock().expect("settings lock");
@@ -1448,129 +1261,11 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
             save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
             Ok(json!({"ok": true, "close_action": choice}))
         }
-        "desktop_exit" => {
-            if let Some(ref proxy) = state.exit_sender {
-                let p = proxy.clone();
-                thread::spawn(move || {
-                    thread::sleep(std::time::Duration::from_millis(200));
-                    let _ = p.send_event(crate::UserEvent::ExitApp);
-                });
-            }
-            Ok(json!({"ok": true}))
-        }
-        "appearance_config" => {
-            let mut settings = state.settings.lock().expect("settings lock");
-            if let Some(raw_theme) = args.get("theme").and_then(Value::as_str) {
-                let theme = customization::theme_alias(raw_theme);
-                if !customization::THEMES.contains(&theme) {
-                    return Err("Неизвестная тема".to_string());
-                }
-                settings["appearance"]["theme"] = json!(theme);
-                settings["customization"]["theme"] = json!(theme);
-                if let Some((bg, accent)) = customization::theme_palette(theme) {
-                    settings["customization"]["background"] = json!("color");
-                    settings["customization"]["background_color"] = json!(bg);
-                    settings["customization"]["accent"] = json!(accent);
-                    settings["customization"]["colors_custom"] = json!(false);
-                    settings["customization"]["panel_opacity"] = json!(94);
-                }
-            }
-            if let Some(view) = args.get("library_view").and_then(Value::as_str) {
-                if !matches!(view, "gallery" | "list") {
-                    return Err("Неизвестный вид библиотеки".to_string());
-                }
-                settings["appearance"]["library_view"] = json!(view);
-            }
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(settings["appearance"].clone())
-        }
         "customize_config" => {
             let mut settings = state.settings.lock().expect("settings lock");
-            customization::configure(&state.data, &mut settings, &args)
-        }
-        "customize_state" => {
-            let settings = state.settings.lock().expect("settings lock");
-            Ok(json!({
-                "settings": customization::current(&settings),
-                "presets": settings.get("appearance_presets").cloned().unwrap_or_else(|| json!({})),
-            }))
-        }
-        "customize_reset" => {
-            let mut settings = state.settings.lock().expect("settings lock");
-            let defs = customization::defaults();
-            customization::configure(&state.data, &mut settings, &defs)
-        }
-        "customize_import_asset" => {
-            let kind = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("background");
-            if kind != "background" {
-                let ev = args.get("event").and_then(Value::as_str).unwrap_or("");
-                if !customization::SOUND_EVENTS.contains(&ev) {
-                    return Err("Неизвестное событие".to_string());
-                }
-            }
-            let picked = if kind == "sound" {
-                rfd::FileDialog::new()
-                    .add_filter("Звук", &["wav", "mp3", "ogg", "m4a"])
-                    .pick_file()
-            } else {
-                rfd::FileDialog::new()
-                    .add_filter("Фон", &["png", "jpg", "jpeg", "gif", "mp4", "webm"])
-                    .pick_file()
-            };
-            let Some(path) = picked else {
-                return Ok(json!({"cancelled": true}));
-            };
-            customization::import_asset(&state.root, &state.data, &path, kind)
-        }
-        "customize_cover" => {
-            let cid = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "Не указан id клипа".to_string())?;
-            let pos = args.get("time").and_then(Value::as_f64).unwrap_or(0.0);
-            let mut settings = state.settings.lock().expect("settings lock");
-            customization::set_cover(
-                &state.root,
-                &state.data,
-                &state.library,
-                &mut settings,
-                cid,
-                pos,
-            )
-        }
-        "customize_preset_save" => {
-            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-            let mut settings = state.settings.lock().expect("settings lock");
-            customization::save_preset(&state.data, &mut settings, name)
-        }
-        "customize_preset_delete" => {
-            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
-            let mut settings = state.settings.lock().expect("settings lock");
-            customization::delete_preset(&state.data, &mut settings, name)
-        }
-        "customize_preset_export" => {
-            let Some(target) = rfd::FileDialog::new()
-                .set_file_name("Мой AFTERPLAY.afterplay-theme")
-                .add_filter("Оформление AFTERPLAY", &["afterplay-theme"])
-                .save_file()
-            else {
-                return Ok(json!({"cancelled": true}));
-            };
-            let settings = state.settings.lock().expect("settings lock");
-            customization::export_preset_to(&state.data, &settings, &target)
-        }
-        "customize_preset_import" => {
-            let Some(source) = rfd::FileDialog::new()
-                .add_filter("Оформление AFTERPLAY", &["afterplay-theme"])
-                .pick_file()
-            else {
-                return Ok(json!({"cancelled": true}));
-            };
-            let mut settings = state.settings.lock().expect("settings lock");
-            customization::import_preset_from(&state.data, &mut settings, &source)
+            merge_customization(&mut settings["customization"], &args);
+            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
+            Ok(settings["customization"].clone())
         }
         "autostart_config" => {
             let enabled = args
@@ -1587,31 +1282,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
         "shortcut_desktop" => {
             let path = desktop::create_desktop_shortcut()?;
             Ok(json!({"ok": true, "path": path}))
-        }
-        "shortcut_taskbar" => desktop::create_taskbar_shortcut(),
-        "window_control" => {
-            let cmd = args
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if let Some(ref proxy) = state.exit_sender {
-                let _ = proxy.send_event(crate::UserEvent::WindowControl(cmd));
-            }
-            Ok(json!({"ok": true}))
-        }
-        "customize_sound" => {
-            let event = crate::feedback::SoundEvent::parse(
-                args.get("event")
-                    .and_then(Value::as_str)
-                    .unwrap_or("success"),
-            );
-            let cfg = args
-                .get("settings")
-                .cloned()
-                .unwrap_or_else(|| customization_snapshot(&state.settings));
-            let played = crate::feedback::play_sound_feedback(&state.data, &cfg, event, true);
-            Ok(json!({"played": played}))
         }
         "customize_notice" => {
             let cfg = args
@@ -1640,7 +1310,7 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
             });
             Ok(json!({"ok": true}))
         }
-        "window_chrome_config" | "window_state" => {
+        "window_chrome_config" => {
             let colors = args.get("colors");
             let bg_bgr = colors
                 .and_then(|c| c.get("background"))
@@ -1661,17 +1331,6 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
                 "maximized": false
             }))
         }
-        "pet_config" => {
-            let mut settings = state.settings.lock().expect("settings lock");
-            if let Some(enabled) = args.get("enabled").and_then(Value::as_bool) {
-                settings["pet"]["enabled"] = json!(enabled);
-            }
-            if let Some(sound) = args.get("sound").and_then(Value::as_bool) {
-                settings["pet"]["sound"] = json!(sound);
-            }
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(settings["pet"].clone())
-        }
         "ui_prefs" => {
             let mut settings = state.settings.lock().expect("settings lock");
             if let Some(obj) = args.as_object() {
@@ -1687,33 +1346,7 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
             }
             Ok(settings["ui_prefs"].clone())
         }
-        "editor_layout_config" => {
-            let height = args
-                .get("timeline_height")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| "Некорректная высота дорожки".to_string())?;
-            if !(110.0..=1200.0).contains(&height) {
-                return Err("Некорректная высота дорожки".to_string());
-            }
-            let mut settings = state.settings.lock().expect("settings lock");
-            settings["editor_layout"] = json!({"timeline_height": height.round() as i64});
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(settings["editor_layout"].clone())
-        }
-        "onboarding_offer" => {
-            let mut settings = state.settings.lock().expect("settings lock");
-            if settings
-                .get("onboarding")
-                .and_then(|o| o.get("status"))
-                .is_some()
-            {
-                return Ok(json!({"show": false, "onboarding": settings["onboarding"]}));
-            }
-            settings["onboarding"] = json!({"version": 1, "status": "offered"});
-            save_settings(&state.data, &settings).map_err(|e| e.to_string())?;
-            Ok(json!({"show": true, "onboarding": settings["onboarding"]}))
-        }
-        "onboarding_config" | "onboarding_state" => {
+        "onboarding_config" => {
             let mut settings = state.settings.lock().expect("settings lock");
             let status = args
                 .get("status")

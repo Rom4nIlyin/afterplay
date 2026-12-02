@@ -1,5 +1,4 @@
 use crate::ffmpeg::hidden_command;
-use serde_json::{Value, json};
 use std::path::Path;
 
 const AUTOSTART_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -160,55 +159,6 @@ Write-Output $lnk
     }
 
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Creates a Start Menu Programs shortcut and opens Explorer selecting it so the user can pin it to Taskbar.
-pub fn create_taskbar_shortcut() -> Result<Value, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Не найден путь к exe: {e}"))?;
-    let exe_dir = exe
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    let script = r#"
-$programs = [Environment]::GetFolderPath('Programs')
-$lnk = Join-Path $programs $env:AFTERPLAY_LNK_NAME
-$ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut($lnk)
-$sc.TargetPath = $env:AFTERPLAY_EXE
-$sc.WorkingDirectory = $env:AFTERPLAY_DIR
-$sc.IconLocation = "$env:AFTERPLAY_EXE,0"
-$sc.Description = 'AFTERPLAY — видеотека и мгновенный повтор'
-$sc.Save()
-Write-Output $lnk
-"#;
-
-    let out = hidden_command(Path::new("powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("AFTERPLAY_EXE", &exe)
-        .env("AFTERPLAY_DIR", &exe_dir)
-        .env("AFTERPLAY_LNK_NAME", "AFTERPLAY Rust.lnk")
-        .output()
-        .map_err(|e| format!("Не удалось создать ярлык: {e}"))?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "Не удалось создать ярлык в меню Пуск: {}",
-            err.trim()
-        ));
-    }
-
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{path}"))
-        .spawn();
-
-    Ok(json!({
-        "path": path,
-        "pinned": false,
-        "requires_windows_menu": true
-    }))
 }
 
 /// Computes the top-left `(x, y)` popup coordinate inside a monitor work area for a given corner.

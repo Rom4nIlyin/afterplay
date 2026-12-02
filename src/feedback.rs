@@ -23,15 +23,6 @@ impl SoundEvent {
             Self::Error => "error",
         }
     }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "mark" => Self::Mark,
-            "saving" => Self::Saving,
-            "error" => Self::Error,
-            _ => Self::Success,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

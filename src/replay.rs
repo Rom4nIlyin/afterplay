@@ -42,7 +42,6 @@ struct CaptureSession {
     audio_titles: Vec<String>,
     child: Child,
     audio: Option<AudioPipeline>,
-    inputs: Option<crate::inputs::RawInputRecorder>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stop_flag: Arc<AtomicBool>,
     saving_active: Arc<AtomicBool>,
@@ -280,12 +279,6 @@ impl ReplayEngine {
             .and_then(|s| s.audio.as_ref())
             .map(|a| f32::from_bits(a.peak.load(Ordering::Relaxed)))
             .unwrap_or(0.0);
-        let input_enabled = settings
-            .get("input_recording")
-            .and_then(|v| v.get("enabled"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let input_active = g.session.as_ref().is_some_and(|s| s.inputs.is_some());
         json!({
             "phase": g.phase,
             "continuous": g.continuous,
@@ -306,20 +299,9 @@ impl ReplayEngine {
             "last_error": g.last_error,
             "mic_muted": self.mic_muted.load(Ordering::Relaxed),
             "audio_peak": audio_peak,
-            "input_recording": {
-                "enabled": input_enabled,
-                "active": input_active,
-            },
             "settings": settings.get("replay").cloned().unwrap_or_else(|| json!({})),
             "backend_note": g.backend_note,
         })
-    }
-
-    pub fn configure_inputs(&self, enabled: bool) -> Result<(), String> {
-        let mut s = self.settings.lock().expect("settings lock");
-        s["input_recording"] = json!({"enabled": enabled});
-        save_settings(&self.data, &s).map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub fn start_replay(&self) -> Result<Value, String> {
@@ -456,31 +438,6 @@ impl ReplayEngine {
             self.mic_gain_pct
                 .store(gain.clamp(0, 400) as u32, Ordering::Relaxed);
         }
-    }
-
-    pub fn configure(&self, args: &Value) -> Result<Value, String> {
-        if self.is_active() {
-            return Err(
-                "Остановите повтор или запись перед изменением параметров захвата".to_string(),
-            );
-        }
-        let mut settings = self.settings.lock().expect("settings lock");
-        let mut merged = settings
-            .get("replay")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(patch) = args.as_object() {
-            for (k, v) in patch {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        let validated = crate::profiles::validate_profile_settings(&Value::Object(merged))?;
-        let validated_val = Value::Object(validated);
-        settings["replay"] = validated_val.clone();
-        self.sync_mic_from_settings(&validated_val);
-        save_settings(&self.data, &settings).map_err(|e| e.to_string())?;
-        Ok(validated_val)
     }
 
     pub fn shutdown(&self) {
@@ -855,9 +812,6 @@ impl ReplayEngine {
                         if let Some(ap) = sess.audio.take() {
                             ap.stop();
                         }
-                        if let Some(mut inp) = sess.inputs.take() {
-                            inp.stop();
-                        }
                         let _ = fs::remove_dir_all(&sess.buffer_dir);
                     }
                     break;
@@ -887,35 +841,6 @@ impl ReplayEngine {
             }
         });
 
-        let input_enabled = {
-            let s = self.settings.lock().expect("settings lock");
-            s.get("input_recording")
-                .and_then(|v| v.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
-        let inputs = if input_enabled {
-            let t_hwnd = target_window.as_ref().map(|w| w.hwnd).unwrap_or(0);
-            let t_path = target_window
-                .as_ref()
-                .map(|w| w.path.clone())
-                .unwrap_or_default();
-            let track = crate::inputs::InputTrack::new(&buffer_dir, epoch);
-            match crate::inputs::RawInputRecorder::start(track, t_hwnd, t_path) {
-                Ok(rec) => Some(rec),
-                Err(err) => {
-                    crate::bug_report::append_journal(
-                        &self.data,
-                        "input_capture_failed",
-                        json!({"error": err}),
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         Ok((
             CaptureSession {
                 id: session_id,
@@ -924,7 +849,6 @@ impl ReplayEngine {
                 audio_titles: titles,
                 child,
                 audio: audio_pipeline,
-                inputs,
                 stderr_tail,
                 stop_flag,
                 saving_active,
@@ -985,9 +909,6 @@ impl ReplayEngine {
         if let Some(ap) = sess.audio.take() {
             ap.stop();
         }
-        if let Some(mut inp) = sess.inputs.take() {
-            inp.stop();
-        }
         if let Some(h) = sess.maint_handle.take() {
             let _ = h.join();
         }
@@ -1003,7 +924,7 @@ impl ReplayEngine {
         prefix: &str,
     ) -> Result<Value, String> {
         let ffmpeg = find_ffmpeg(&self.root)?;
-        let (csv_path, buffer_dir, audio_titles, marks_snapshot, input_track, settings) = {
+        let (csv_path, buffer_dir, audio_titles, marks_snapshot, settings) = {
             let guard = self.inner.lock().expect("replay lock");
             let Some(ref sess) = guard.session else {
                 return Err("Нет активной сессии захвата".to_string());
@@ -1014,7 +935,6 @@ impl ReplayEngine {
                 sess.buffer_dir.clone(),
                 sess.audio_titles.clone(),
                 (sess.started_epoch, guard.marks.clone()),
-                sess.inputs.as_ref().map(|r| r.track().clone()),
                 s,
             )
         };
@@ -1218,9 +1138,6 @@ impl ReplayEngine {
 
         let clip_id = self.library.upsert_exported_clip(&out_path)?;
         let rel_start = selected.first().map(|s| s.start).unwrap_or(0.0) + trim_offset;
-        if let Some(ref track) = input_track {
-            let _ = track.attach(&out_path, rel_start, clip_duration);
-        }
         let clip_start_epoch = marks_snapshot.0 + rel_start;
         let clip_marks = filter_marks_for_clip(&marks_snapshot.1, clip_start_epoch, clip_duration);
         if !clip_marks.is_empty() {

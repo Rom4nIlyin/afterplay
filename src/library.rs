@@ -589,58 +589,6 @@ impl LibraryDb {
         }
         before.saturating_sub(self.cache_bytes())
     }
-
-    pub fn list_exports(&self, settings: &Value) -> Vec<Value> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for dir in recording_dirs(settings, &self.data_dir) {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let ext = p
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !matches!(ext.as_str(), "mp4" | "gif") {
-                        continue;
-                    }
-                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if name.contains(".partial.") || !p.is_file() {
-                        continue;
-                    }
-                    let key_path = normalized_key(&p);
-                    if !seen.insert(key_path) {
-                        continue;
-                    }
-                    if let Ok(meta) = fs::metadata(&p) {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs_f64())
-                            .unwrap_or(0.0);
-                        out.push(json!({
-                            "key": clip_id_for_path(&p),
-                            "name": name,
-                            "path": p.to_string_lossy(),
-                            "size": meta.len(),
-                            "mtime": mtime,
-                            "at": format!("{:.0}", mtime)
-                        }));
-                    }
-                }
-            }
-        }
-        out.sort_by(|a, b| {
-            b["mtime"]
-                .as_f64()
-                .unwrap_or(0.0)
-                .total_cmp(&a["mtime"].as_f64().unwrap_or(0.0))
-        });
-        out.truncate(200);
-        out
-    }
 }
 
 pub fn clip_id_for_path(path: &Path) -> String {
@@ -789,17 +737,35 @@ mod tests {
     #[test]
     fn scans_and_indexes_sample_mp4_when_ffmpeg_present() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sample = manifest_dir.join("assets/ui/backgrounds/aurora.mp4");
-        if !sample.is_file() || find_ffmpeg(&manifest_dir).is_err() {
+        let Ok(ff) = find_ffmpeg(&manifest_dir) else {
             return;
-        }
+        };
         let tmp =
             std::env::temp_dir().join(format!("afterplay_rust_test_{}", Uuid::new_v4().simple()));
         let rec = tmp.join("exports");
         let data = tmp.join("data");
         fs::create_dir_all(&rec).unwrap();
         fs::create_dir_all(data.join("thumbs")).unwrap();
-        fs::copy(&sample, rec.join("aurora.mp4")).unwrap();
+        let sample_mp4 = rec.join("sample.mp4");
+        let out = crate::ffmpeg::hidden_command(&ff)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=320x180:d=1.0:r=30",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&sample_mp4)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ffmpeg failed generating sample");
 
         let lib = LibraryDb::new(manifest_dir, data.clone()).unwrap();
         let settings = json!({
@@ -817,7 +783,7 @@ mod tests {
         assert!(data.join("thumbs").join(format!("{id}.jpg")).is_file());
 
         // Simulate deleting the file externally in Explorer, then deleting the stale clip in UI.
-        fs::remove_file(rec.join("aurora.mp4")).unwrap();
+        fs::remove_file(&sample_mp4).unwrap();
         let del = lib
             .recycle_video(&json!({"id": id, "delete_mode": "recycle"}))
             .expect("deleting missing file should remove DB row");
