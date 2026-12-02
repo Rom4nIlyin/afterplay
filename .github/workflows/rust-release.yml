@@ -63,8 +63,8 @@ jobs:
           if (Test-Path "package\AppxManifest.xml") { Copy-Item -LiteralPath "package\AppxManifest.xml" -Destination "$bundleRoot\AppxManifest.xml" }
           if (Test-Path "package\resources.pri") { Copy-Item -LiteralPath "package\resources.pri" -Destination "$bundleRoot\resources.pri" }
           if (Test-Path "package") { Copy-Item -Recurse -Force -Path "package" -Destination "$bundleRoot\package" }
-          & "$bundleRoot\AFTERPLAY-Rust.exe" --smoke
-          if ($LASTEXITCODE -ne 0) { throw "Smoke test failed" }
+          $p = Start-Process -FilePath "$bundleRoot\AFTERPLAY-Rust.exe" -ArgumentList "--smoke" -WorkingDirectory $bundleRoot -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$bundleRoot\data"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $zipName = "AFTERPLAY-Rust-$ver-Portable-Win64.zip"
