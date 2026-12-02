@@ -1,0 +1,85 @@
+name: Rust Portable Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Rust branch version without rust-v prefix (e.g. 0.1.0)
+        required: false
+        default: ''
+  push:
+    branches: ['rust']
+    paths: ['Cargo.toml']
+    tags: ['rust-v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rust-portable-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve version and check tag
+        shell: pwsh
+        run: |
+          $ver = $env:INPUT_VERSION -replace '^(rust-)?v', ''
+          if (-not $ver) {
+            $ver = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid semver: $ver" }
+          $tag = "rust-v$ver"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          "RELEASE_VERSION=$ver" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "RELEASE_EXISTS=$($exists.ToString().ToLower())" >> $env:GITHUB_ENV
+      - name: Test and build release binary
+        shell: pwsh
+        run: |
+          cargo test
+          if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
+      - name: Package portable archive and verify smoke test
+        shell: pwsh
+        run: |
+          $ver = $env:RELEASE_VERSION
+          $bundleRoot = Join-Path $PWD "build\AFTERPLAY Rust"
+          New-Item -ItemType Directory -Force -Path $bundleRoot | Out-Null
+          Copy-Item -LiteralPath "target\release\AFTERPLAY-Rust.exe" -Destination "$bundleRoot\AFTERPLAY-Rust.exe"
+          $wv2 = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" | Where-Object { $_.Directory.Name -eq "x64" } | Select-Object -First 1
+          if ($wv2) { Copy-Item -LiteralPath $wv2.FullName -Destination "$bundleRoot\WebView2Loader.dll" }
+          if (Test-Path "package\AppxManifest.xml") { Copy-Item -LiteralPath "package\AppxManifest.xml" -Destination "$bundleRoot\AppxManifest.xml" }
+          if (Test-Path "package\resources.pri") { Copy-Item -LiteralPath "package\resources.pri" -Destination "$bundleRoot\resources.pri" }
+          if (Test-Path "package") { Copy-Item -Recurse -Force -Path "package" -Destination "$bundleRoot\package" }
+          & "$bundleRoot\AFTERPLAY-Rust.exe" --smoke
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test failed" }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$bundleRoot\data"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $zipName = "AFTERPLAY-Rust-$ver-Portable-Win64.zip"
+          $zipPath = Join-Path $PWD "dist\$zipName"
+          Compress-Archive -Path $bundleRoot -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash *$zipName" | Set-Content -Path "$zipPath.sha256" -Encoding ascii
+      - name: Publish GitHub prerelease for rust branch
+        if: env.RELEASE_EXISTS != 'true'
+        shell: pwsh
+        run: |
+          $assets = @(Get-ChildItem dist\*.zip, dist\*.sha256 | ForEach-Object FullName)
+          gh release create $env:RELEASE_TAG @assets `
+            --target $env:GITHUB_SHA `
+            --title "AFTERPLAY Rust $($env:RELEASE_TAG)" `
+            --notes "Monolithic Rust build from the `rust` branch (no Python/CLR). Updates stay isolated to `rust-v*` releases." `
+            --prerelease
+          if ($LASTEXITCODE -ne 0) { throw "Release publication failed" }

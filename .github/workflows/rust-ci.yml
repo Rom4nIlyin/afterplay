@@ -1,0 +1,38 @@
+name: Rust CI
+
+on:
+  push:
+    branches: ['rust']
+  pull_request:
+    branches: ['rust']
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run unit tests
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: Smoke test binary
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "afterplay-rust-smoke"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath "target\release\AFTERPLAY-Rust.exe" -Destination "$stage\AFTERPLAY-Rust.exe"
+          $wv2 = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" | Where-Object { $_.Directory.Name -eq "x64" } | Select-Object -First 1
+          if ($wv2) { Copy-Item -LiteralPath $wv2.FullName -Destination "$stage\WebView2Loader.dll" }
+          & "$stage\AFTERPLAY-Rust.exe" --smoke
+          if ($LASTEXITCODE -ne 0) { throw "Smoke test failed" }

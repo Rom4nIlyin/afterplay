@@ -13,25 +13,19 @@ settings.json
 *.pcm
 *.log
 
-# Generated runtimes, builds and downloads
-/runtime/
-/.venv/
+# Rust build outputs & release artifacts
+/target/
 /build/
 /dist/
-/prerequisites/
 /backups/
 /work/
 *.exe
 *.dll
 *.zip
-*.pyc
-__pycache__/
 .DS_Store
 .env
 .env.*
 
-# Generated built-in background shipped with the interface
-!src/ui/backgrounds/aurora.mp4
-
-# Owned, credited pet audio is part of the interface, not a user recording.
-!src/ui/pets/purr.wav
+# Built-in UI media assets
+!assets/ui/backgrounds/aurora.mp4
+!assets/ui/pets/purr.wav
