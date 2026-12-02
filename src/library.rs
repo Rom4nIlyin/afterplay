@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "gif"];
 
@@ -14,6 +15,7 @@ pub struct LibraryDb {
     db_path: PathBuf,
     data_dir: PathBuf,
     install_root: PathBuf,
+    prune_state: Arc<Mutex<(bool, Option<Instant>)>>,
 }
 
 impl LibraryDb {
@@ -23,6 +25,7 @@ impl LibraryDb {
             db_path,
             data_dir,
             install_root,
+            prune_state: Arc::new(Mutex::new((false, None))),
         };
         let conn = lib.connect()?;
         conn.execute_batch(
@@ -400,6 +403,32 @@ impl LibraryDb {
         Ok(missing.len())
     }
 
+    /// Throttled background pruning of deleted files (max once every 5s), never blocking HTTP poll.
+    pub fn prune_missing_soon(&self, settings: Value) {
+        let now = Instant::now();
+        {
+            let mut guard = self.prune_state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0
+                || guard
+                    .1
+                    .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(5))
+            {
+                return;
+            }
+            guard.0 = true;
+            guard.1 = Some(now);
+        }
+        let lib = self.clone();
+        std::thread::Builder::new()
+            .name("afterplay-prune".into())
+            .spawn(move || {
+                let _ = lib.prune_missing(&settings);
+                let mut guard = lib.prune_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0 = false;
+            })
+            .ok();
+    }
+
     pub fn recycle_video(&self, args: &Value) -> Result<Value, String> {
         let mode = args
             .get("delete_mode")
@@ -417,7 +446,7 @@ impl LibraryDb {
         let path = Path::new(path_str);
         let buffer_dir = self.data_dir.join("replay-buffer");
 
-        if !is_video_file(path) || is_internal_media(path, &buffer_dir) {
+        if !has_video_ext(path) || is_internal_media(path, &buffer_dir) {
             return Err("Можно удалять только обычные видеофайлы из библиотеки".to_string());
         }
 
@@ -433,6 +462,10 @@ impl LibraryDb {
                 "delete_mode": mode,
                 "missing": true
             }));
+        }
+
+        if !path.is_file() {
+            return Err("Можно удалять только обычные видеофайлы из библиотеки".to_string());
         }
 
         if mode == "permanent" {
@@ -701,16 +734,17 @@ pub fn is_internal_media(path: &Path, buffer_dir: &Path) -> bool {
     normalized_key(path).starts_with(&normalized_key(buffer_dir))
 }
 
-fn is_video_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
+fn has_video_ext(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     VIDEO_EXTS.contains(&ext.as_str())
+}
+
+fn is_video_file(path: &Path) -> bool {
+    path.is_file() && has_video_ext(path)
 }
 
 fn collect_videos_recursive(
@@ -779,8 +813,16 @@ mod tests {
         let clips = lib.list_clips(&settings).unwrap();
         assert_eq!(clips.len(), 1);
         assert!(clips[0]["duration"].as_f64().unwrap_or(0.0) > 0.0);
-        let id = clips[0]["id"].as_str().unwrap();
+        let id = clips[0]["id"].as_str().unwrap().to_string();
         assert!(data.join("thumbs").join(format!("{id}.jpg")).is_file());
+
+        // Simulate deleting the file externally in Explorer, then deleting the stale clip in UI.
+        fs::remove_file(rec.join("aurora.mp4")).unwrap();
+        let del = lib
+            .recycle_video(&json!({"id": id, "delete_mode": "recycle"}))
+            .expect("deleting missing file should remove DB row");
+        assert_eq!(del["missing"].as_bool(), Some(true));
+        assert!(lib.list_clips(&settings).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

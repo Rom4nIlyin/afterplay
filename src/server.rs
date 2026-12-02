@@ -594,6 +594,16 @@ pub fn dispatch_api(state: &AppState, action: &str, args: Value) -> Result<Value
     match action {
         "state" => {
             let settings = state.settings.lock().expect("settings lock").clone();
+            let visible = args.get("visible").and_then(Value::as_bool) != Some(false);
+            let scan_running = state
+                .jobs
+                .lock()
+                .expect("jobs lock")
+                .iter()
+                .any(|j| j["status"] == "running" && j["label"] == "Индексация видео");
+            if visible && !scan_running {
+                state.library.prune_missing_soon(settings.clone());
+            }
             let clips = state.library.list_clips(&settings).unwrap_or_default();
             let jobs: Vec<Value> = state
                 .jobs

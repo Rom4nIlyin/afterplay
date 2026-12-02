@@ -526,10 +526,10 @@ where
 
         let mut vf = if vertical {
             format!(
-                "scale={vw}:{vh}:force_original_aspect_ratio=increase:flags=lanczos,crop={vw}:{vh},setsar=1"
+                "setpts=PTS-STARTPTS,scale={vw}:{vh}:force_original_aspect_ratio=increase:flags=lanczos,crop={vw}:{vh},setsar=1"
             )
         } else {
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1".to_string()
+            "setpts=PTS-STARTPTS,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1".to_string()
         };
 
         let audio_plan = build_audio_args(&info, args)?;
@@ -541,7 +541,10 @@ where
                 .and_then(Value::as_i64)
                 .unwrap_or(30);
             let plan = discord_plan(seg_dur, expected_audio, info.height, dfps)?;
-            vf = format!("fps={dfps},scale=-2:{}:flags=lanczos,setsar=1", plan.2);
+            vf = format!(
+                "setpts=PTS-STARTPTS,fps={dfps},scale=-2:{}:flags=lanczos,setsar=1",
+                plan.2
+            );
             discord = Some(plan);
         }
 
@@ -665,7 +668,12 @@ where
         }
 
         let mut cmd = hidden_command(&ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-ss"])
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        if copy_video {
+            // Cut cleanly on the preceding IDR keyframe to prevent first-second P/B-frame artifacts.
+            cmd.arg("-noaccurate_seek");
+        }
+        cmd.arg("-ss")
             .arg(format!("{start:.3}"))
             .arg("-i")
             .arg(&src)
@@ -732,6 +740,8 @@ where
         }
 
         cmd.args([
+            "-avoid_negative_ts",
+            "make_zero",
             "-movflags",
             "+faststart",
             "-progress",
