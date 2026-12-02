@@ -79,7 +79,7 @@ pub fn set_autostart(enabled: bool) -> Result<bool, String> {
     let result = if enabled {
         let exe =
             std::env::current_exe().map_err(|e| format!("Не найден путь к программе: {e}"))?;
-        let cmd = format!("\"{}\"", exe.display());
+        let cmd = format!("\"{}\" --autostart", exe.display());
         let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
         let bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(wide.as_ptr().cast(), wide.len() * 2) };
@@ -113,6 +113,13 @@ pub fn set_autostart(enabled: bool) -> Result<bool, String> {
 #[cfg(not(windows))]
 pub fn set_autostart(enabled: bool) -> Result<bool, String> {
     Ok(enabled)
+}
+
+/// Ensures an already-enabled autostart entry carries `--autostart` and points to the current exe.
+pub fn refresh_autostart_if_enabled() {
+    if is_autostart_enabled() {
+        let _ = set_autostart(true);
+    }
 }
 
 /// Creates a desktop `.lnk` shortcut for `AFTERPLAY-Rust.exe` via WScript.Shell.

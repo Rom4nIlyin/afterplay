@@ -102,16 +102,26 @@ fn main() {
         return;
     }
 
-    let _instance_guard = acquire_single_instance();
+    let start_hidden = args
+        .iter()
+        .any(|a| a == "--autostart" || a == "--tray" || a == "--minimized");
+
+    let _instance_guard = acquire_single_instance(!start_hidden);
     let _job_guard = attach_kill_on_close_job();
     set_app_user_model_id();
+    desktop::refresh_autostart_if_enabled();
     log_line(
         &data,
-        &format!("Starting AFTERPLAY-Rust {}", updater::VERSION),
+        &format!(
+            "Starting AFTERPLAY-Rust {} (autostart_tray={})",
+            updater::VERSION,
+            start_hidden
+        ),
     );
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    spawn_show_signal_listener(proxy.clone());
 
     let srv = server::start_server(root, data.clone(), token, Some(proxy.clone()))
         .expect("Failed to start local HTTP server");
@@ -200,6 +210,7 @@ fn main() {
 
         let mut builder = WindowBuilder::new()
             .with_title("AFTERPLAY")
+            .with_visible(!start_hidden)
             .with_window_icon(window_icon.clone())
             .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(tao::dpi::LogicalSize::new(1050.0, 700.0));
@@ -224,6 +235,10 @@ fn main() {
 
     let mut tray_ctrl = tray::create_tray().ok();
     log_line(&data, &format!("Tray initialized: {}", tray_ctrl.is_some()));
+    if start_hidden && tray_ctrl.is_none() {
+        // Safety fallback: never stay hidden if the tray icon could not be created.
+        window.set_visible(true);
+    }
 
     let show_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
@@ -311,6 +326,7 @@ fn main() {
 
         match event {
             Event::UserEvent(UserEvent::ShowWindow) => {
+                window.set_minimized(false);
                 window.set_visible(true);
                 window.set_focus();
             }
@@ -523,13 +539,22 @@ fn attach_kill_on_close_job() -> Option<()> {
 }
 
 #[cfg(windows)]
-fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows::Win32::System::Threading::CreateMutexW;
+fn acquire_single_instance(signal_show: bool) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::{
+        CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
+    };
     use windows::core::w;
     unsafe {
         if let Ok(handle) = CreateMutexW(None, false, w!("Local\\AfterplayRustInstance")) {
             if GetLastError() == ERROR_ALREADY_EXISTS {
+                if signal_show
+                    && let Ok(ev) =
+                        OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\AfterplayRustShow"))
+                {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
                 std::process::exit(0);
             }
             return Some(handle);
@@ -539,6 +564,30 @@ fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
 }
 
 #[cfg(not(windows))]
-fn acquire_single_instance() -> Option<()> {
+fn acquire_single_instance(_signal_show: bool) -> Option<()> {
     None
 }
+
+#[cfg(windows)]
+fn spawn_show_signal_listener(proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::w;
+
+    std::thread::Builder::new()
+        .name("afterplay-show-signal".into())
+        .spawn(move || unsafe {
+            let Ok(ev) = CreateEventW(None, false, false, w!("Local\\AfterplayRustShow")) else {
+                return;
+            };
+            while WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
+                if proxy.send_event(UserEvent::ShowWindow).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+fn spawn_show_signal_listener(_proxy: tao::event_loop::EventLoopProxy<UserEvent>) {}
