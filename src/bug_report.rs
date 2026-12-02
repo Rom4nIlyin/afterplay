@@ -272,7 +272,7 @@ fn hide_path_suffix(path_tail: &str) -> String {
     let last_seg = trimmed.rsplit(['\\', '/']).next().unwrap_or("");
     if let Some((_, ext)) = last_seg.rsplit_once('.') {
         let ext_low = ext.to_ascii_lowercase();
-        if matches!(ext_low.as_str(), "rs" | "py" | "dll" | "exe") {
+        if matches!(ext_low.as_str(), "rs" | "py" | "pyw" | "pyd" | "dll") {
             return format!("\\{last_seg}");
         }
         if !ext.is_empty() && ext.len() <= 5 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -324,11 +324,12 @@ fn redact_paths(input: &str) -> String {
             while j < bytes.len()
                 && !matches!(
                     bytes[j],
-                    b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b')' | b'>' | b'|' | b'*' | b'?'
+                    b'\r' | b'\n' | b'"' | b'\'' | b',' | b';' | b'>' | b'|' | b'*' | b'?'
                 )
             {
-                if bytes[j] == b' ' {
-                    // Allow spaces inside intermediate folder names (`Program Files\...`), stop otherwise.
+                if bytes[j] == b' ' || bytes[j] == b')' {
+                    // Allow spaces and `)` inside intermediate folder names like `Program Files (x86)\...`,
+                    // or spaces inside a filename if the word before a space continues into a subpath/extension.
                     let rest = &input[j + 1..];
                     let has_sep_before_break = rest
                         .find(['\\', '/', '\r', '\n', '"', '\''])
@@ -923,6 +924,14 @@ mod tests {
         assert_eq!(obj["window_title"], json!("<hidden>"));
         assert_eq!(obj["clip_name"], json!("<hidden>"));
         assert_eq!(obj["ok"], json!(true));
+
+        let game_log = r.text(
+            r"Auto-record matched C:\Program Files (x86)\Steam\steamapps\common\Gloria Victis\gv.exe (hwnd=67620)",
+        );
+        assert_eq!(
+            game_log,
+            r"Auto-record matched <path>\<file>.exe (hwnd=67620)"
+        );
     }
 
     #[test]

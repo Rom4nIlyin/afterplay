@@ -683,6 +683,8 @@ impl ReplayEngine {
                     "48000".into(),
                     "-ac".into(),
                     "2".into(),
+                    "-ch_layout".into(),
+                    "stereo".into(),
                     "-i".into(),
                     ppath.clone(),
                 ]);
@@ -826,6 +828,11 @@ impl ReplayEngine {
                     append_host_log(
                         &data_c,
                         &format!("Capture FFmpeg exited unexpectedly: {tail}"),
+                    );
+                    crate::bug_report::append_journal(
+                        &data_c,
+                        "capture_ffmpeg_exited",
+                        json!({"error": tail}),
                     );
                     let mut orphan = {
                         let mut g = inner_c.lock().expect("replay lock");
